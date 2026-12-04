@@ -611,6 +611,12 @@ namespace OnlineMongoMigrationProcessor.Helpers.Mongo
             return version;
         }
 
+        internal static bool IsServerVersionOlderThan(string? version, int major, int minor)
+        {
+            return Version.TryParse(version?.Split('-', '+')[0], out var parsed)
+                && parsed < new Version(major, minor);
+        }
+
 #if !LEGACY_MONGODB_DRIVER
         public async static Task ResetCS(MigrationJob job, MigrationUnit mu, bool syncBack)
         {
@@ -1070,11 +1076,20 @@ namespace OnlineMongoMigrationProcessor.Helpers.Mongo
         }
 
 
-        public static async Task<bool> CheckCollectionExistsAsync(MongoClient client, string databaseName, string collectionName)
+        public static async Task<bool> CheckCollectionExistsAsync(MongoClient client, string databaseName, string collectionName, bool useLegacyCommands = false)
         {               
             MigrationJobContext.AddVerboseLog($"Checking if collection exists: {databaseName}.{collectionName}");
 
             var db = client.GetDatabase(databaseName);
+            if (useLegacyCommands)
+            {
+                using var cursor = await db.ListCollectionsAsync(new ListCollectionsOptions
+                {
+                    Filter = new BsonDocument("name", collectionName)
+                });
+                return await cursor.AnyAsync();
+            }
+
             var coll = db.GetCollection<RawBsonDocument>(collectionName);
             try
             {
@@ -1806,20 +1821,20 @@ namespace OnlineMongoMigrationProcessor.Helpers.Mongo
             };
         }
 
-        private static string DataTypeToBsonType(DataType dataType)
+        private static int DataTypeToBsonType(DataType dataType)
         {
             return dataType switch
             {
-                DataType.ObjectId => "objectId",
-                DataType.Int => "int",
-                DataType.Int64 => "long",
-                DataType.Double => "double",
-                DataType.String => "string",
-                DataType.Decimal128 => "decimal",
-                DataType.Date => "date",
-                DataType.Timestamp => "timestamp",
-                DataType.Object => "object",
-                DataType.BinData => "binData",
+                DataType.ObjectId => (int)BsonType.ObjectId,
+                DataType.Int => (int)BsonType.Int32,
+                DataType.Int64 => (int)BsonType.Int64,
+                DataType.Double => (int)BsonType.Double,
+                DataType.String => (int)BsonType.String,
+                DataType.Decimal128 => (int)BsonType.Decimal128,
+                DataType.Date => (int)BsonType.DateTime,
+                DataType.Timestamp => (int)BsonType.Timestamp,
+                DataType.Object => (int)BsonType.Document,
+                DataType.BinData => (int)BsonType.Binary,
                 _ => throw new ArgumentException($"Unsupported DataType: {dataType}")
             };
         }
@@ -1900,7 +1915,7 @@ namespace OnlineMongoMigrationProcessor.Helpers.Mongo
             // Only add $type condition if we're not skipping DataType filter
             if (!skipDataTypeFilter || dataType== DataType.Other)
             {
-                idConditions.Add($"\\\"$type\\\": \\\"{DataTypeToBsonType(dataType)}\\\"");
+                idConditions.Add($"\\\"$type\\\": {DataTypeToBsonType(dataType)}");
             }
 
             if (!(gte == null || gte.IsBsonNull) && gte is not BsonMaxKey)
@@ -2560,6 +2575,13 @@ namespace OnlineMongoMigrationProcessor.Helpers.Mongo
             foreach (var dataType in candidateTypes)
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                if (dataType == DataType.Decimal128
+                    && IsServerVersionOlderThan(MigrationJobContext.CurrentlyActiveJob?.SourceServerVersion, 3, 4))
+                {
+                    log.WriteLine($"Skipping Decimal128 probe for {collection.CollectionNamespace}: source versions below 3.4 do not support this BSON type.", LogType.Debug);
+                    continue;
+                }
+
                 try
                 {
                     BsonDocument matchCondition = SamplePartitioner.BuildDataTypeCondition(dataType, userFilter, skipDataTypeFilter: false);
