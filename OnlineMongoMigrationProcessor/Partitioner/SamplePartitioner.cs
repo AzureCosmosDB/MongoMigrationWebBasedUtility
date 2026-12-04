@@ -187,8 +187,8 @@ namespace OnlineMongoMigrationProcessor
                         }
                         else
                         {
-                            log.WriteLine($"Unable to count filtered documents in {collection.CollectionNamespace} and no seed count is available; skipping partitioning.", LogType.Warning);
-                            return null;
+                            log.WriteLine($"Unable to count filtered documents in {collection.CollectionNamespace} and no seed count is available.", LogType.Error);
+                            throw;
                         }
                     }
                 }
@@ -230,7 +230,12 @@ namespace OnlineMongoMigrationProcessor
                     }
                 }
 
-                bool usePaginationPartitioner = dataType != DataType.ObjectId && config.NonObjectIdPartitioner == PartitionerType.UsePagination;
+                bool isLegacySource = MongoHelper.IsServerVersionOlderThan(MigrationJobContext.CurrentlyActiveJob?.SourceServerVersion, 4, 2);
+                bool useObjectIdPartitioner = optimizeForObjectId && dataType == DataType.ObjectId
+                    && config.ObjectIdPartitioner != PartitionerType.UseSampleCommand;
+                bool usePaginationPartitioner =
+                    (isLegacySource && !useObjectIdPartitioner)
+                    || (dataType != DataType.ObjectId && config.NonObjectIdPartitioner == PartitionerType.UsePagination);
 
                 // Will the boundaries actually come from a MongoDB $sample call? The
                 // analytical ObjectId sampler and the pagination probe path do NOT use
@@ -238,10 +243,7 @@ namespace OnlineMongoMigrationProcessor
                 // the genuine $sample path. (sampleCount is ignored downstream by the
                 // analytical sampler, but pagination uses it as a probe count -- so we
                 // must NOT oversample there.)
-                bool willUseDollarSample =
-                    !(optimizeForObjectId && dataType == DataType.ObjectId
-                        && config.ObjectIdPartitioner != PartitionerType.UseSampleCommand)
-                    && !usePaginationPartitioner;
+                bool willUseDollarSample = !useObjectIdPartitioner && !usePaginationPartitioner;
                 int oversampleFactor = willUseDollarSample ? SampleOversampleFactor : 1;
 
                 // chunkCount / segmentCount / sampleCount are derived from the per-type
@@ -271,7 +273,7 @@ namespace OnlineMongoMigrationProcessor
                     throw new ArgumentException("Chunk count must be greater than 0.");
 
 
-                if (optimizeForObjectId && dataType == DataType.ObjectId && config.ObjectIdPartitioner != PartitionerType.UseSampleCommand)
+                if (useObjectIdPartitioner)
                 {
                     try
                     {
@@ -281,22 +283,29 @@ namespace OnlineMongoMigrationProcessor
                         int objectIdBoundaryCount = chunkCount * segmentCount;
                         resultBoundaries = GetChunkBoundariesForObjectId(log, collection, optimizeForMongoDump, objectIdBoundaryCount, segmentCount, userFilter, config, docCountByType);
                     }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
                     catch (Exception ex)
                     {
-                        log.WriteLine($"Falling back to general sampler for {collection.CollectionNamespace} as ObjectId sampler failed. Details:  {ex}", LogType.Warning);
+                        log.WriteLine($"Falling back to {(isLegacySource ? "pagination" : "general sampler")} for {collection.CollectionNamespace} as ObjectId sampler failed. Details:  {ex}", LogType.Warning);
                         MigrationJobContext.AddVerboseLog($"SamplePartitioner.Calculating chunkCount: collection={collection.CollectionNamespace}, dataType={dataType}, userFilter={userFilter}, skipDataTypeFilter={skipDataTypeFilter}, sampleCount={sampleCount}, chunkCount={chunkCount}, segmentCount={segmentCount}");
-                        resultBoundaries = GetChunkBoundariesGeneral(log, collection, optimizeForMongoDump, dataType, userFilter, skipDataTypeFilter, sampleCount, chunkCount, segmentCount, minDocsPerChunk, config, fullDocCountSeed);
+                        if (isLegacySource)
+                            resultBoundaries = GetChunkBoundariesGeneralWithPagination(log, collection, dataType, userFilter, skipDataTypeFilter, sampleCount, segmentCount, chunkCount, docCountByType, cts);
+                        else
+                            resultBoundaries = GetChunkBoundariesGeneral(log, collection, optimizeForMongoDump, dataType, userFilter, skipDataTypeFilter, sampleCount, chunkCount, segmentCount, minDocsPerChunk, config, fullDocCountSeed);
                     }
                 }
                 else
                 {
                     MigrationJobContext.AddVerboseLog($"SamplePartitioner.Calculating chunkCount: collection={collection.CollectionNamespace}, dataType={dataType}, userFilter={userFilter}, skipDataTypeFilter={skipDataTypeFilter}, sampleCount={sampleCount}, chunkCount={chunkCount}, segmentCount={segmentCount}");
 
-                    if (optimizeForObjectId && dataType == DataType.ObjectId && config.ObjectIdPartitioner == PartitionerType.UseSampleCommand)
+                    if (!usePaginationPartitioner && optimizeForObjectId && dataType == DataType.ObjectId && config.ObjectIdPartitioner == PartitionerType.UseSampleCommand)
                         skipDataTypeFilter = true;
 
                     if (usePaginationPartitioner)
-                        resultBoundaries = GetChunkBoundariesGeneralWithPagination(log, collection, dataType, userFilter, skipDataTypeFilter, sampleCount, segmentCount, chunkCount, docCountByType);
+                        resultBoundaries = GetChunkBoundariesGeneralWithPagination(log, collection, dataType, userFilter, skipDataTypeFilter, sampleCount, segmentCount, chunkCount, docCountByType, cts);
                     else
                         resultBoundaries = GetChunkBoundariesGeneral(log, collection, optimizeForMongoDump, dataType, userFilter, skipDataTypeFilter, sampleCount, chunkCount, segmentCount, minDocsPerChunk, config, fullDocCountSeed);
 
@@ -307,9 +316,7 @@ namespace OnlineMongoMigrationProcessor
             }
             catch (OperationCanceledException)
             {
-                ///do nothing
-                docCountByType = 0;
-                return null;
+                throw;
             }
             catch (Exception ex)
             {
@@ -321,8 +328,7 @@ namespace OnlineMongoMigrationProcessor
                 {
                     log.WriteLine($"Error during sampling data where _id is {dataType}: {ex}", LogType.Error);
                 }
-                docCountByType = 0;
-                return null;
+                throw;
             }
 
         }
@@ -464,6 +470,9 @@ namespace OnlineMongoMigrationProcessor
                 }
                 catch (Exception ex)
                 {
+                    if (i == 9 || ex is OperationCanceledException)
+                        throw;
+
                     // If the filtered $sample timed out, drop the user filter and retry against
                     // the whole collection. Boundaries may be slightly less aligned with the
                     // filtered subset, but the samples are re-filtered when the chunks are read.
@@ -583,7 +592,7 @@ namespace OnlineMongoMigrationProcessor
             return chunkBoundaries;
         }
 
-        private static ChunkBoundaries? GetChunkBoundariesGeneralWithPagination(Log log, IMongoCollection<BsonDocument> collection, DataType dataType, BsonDocument userFilter, bool skipDataTypeFilter, long targetPartitionCount, int segmentCount, int targetChunkCount, long docCountByType)
+        private static ChunkBoundaries? GetChunkBoundariesGeneralWithPagination(Log log, IMongoCollection<BsonDocument> collection, DataType dataType, BsonDocument userFilter, bool skipDataTypeFilter, long targetPartitionCount, int segmentCount, int targetChunkCount, long docCountByType, CancellationToken cancellationToken)
         {
             var rawCollection = collection.Database.GetCollection<RawBsonDocument>(collection.CollectionNamespace.CollectionName);
 
@@ -634,6 +643,7 @@ namespace OnlineMongoMigrationProcessor
 
             for (long partitionIndex = 0; partitionIndex < targetPartitionCount; partitionIndex++)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 try
                 {
                     FilterDefinition<RawBsonDocument> rangeFilter = baseFilter;
@@ -652,7 +662,7 @@ namespace OnlineMongoMigrationProcessor
                         .Project<RawBsonDocument>(Builders<RawBsonDocument>.Projection.Include("_id"))
                         .Skip(skipCount)
                         .Limit(1)
-                        .FirstOrDefault();
+                        .FirstOrDefault(cancellationToken);
 
                     if (doc == null || !doc.Contains("_id"))
                     {
@@ -679,7 +689,8 @@ namespace OnlineMongoMigrationProcessor
                         break;
                     }
 
-                    log.WriteLine($"Encountered error in attempt {partitionIndex} while paginating data where _id is {dataType}: {ex}");
+                    log.WriteLine($"Encountered error in attempt {partitionIndex} while paginating data where _id is {dataType}: {ex}", LogType.Error);
+                    throw;
                 }
             }
 

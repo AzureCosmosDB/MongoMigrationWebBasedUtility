@@ -8,6 +8,8 @@ Streamline your migration to Azure DocumentDB with a reliable, easy‑to‑use w
 - **MongoDB Driver**: Uses the driver for bulk copy and change stream catch-up.
 - **MongoDB Driver (Cosmos DB RU read optimized)**: Optimized for Cosmos DB Mongo RU as source. Uses RU-friendly read patterns.
 
+For source MongoDB versions below **4.2**, use an **offline MongoDB Driver** job through a read proxy exposing MongoDB **5.0** frontend wire compatibility. The proxy must return the actual source version in `buildInfo.version`; the tool uses that version, not the frontend wire version, for compatibility decisions. ObjectId time-boundary partitioners work regardless of source version. Legacy sources use pagination instead of `$sample`, including as a fallback if ObjectId partitioning fails. Generated `$type` predicates use numeric BSON type codes, which also work before MongoDB 3.2. Decimal128 probes are skipped below 3.4. MongoDump/Restore, RU-optimized, online, sync-only, and sync-back jobs are not supported for these sources.
+
 ### Migration mode
 
 - **Offline**: Snapshot-only copy. Job completes automatically when copy finishes.

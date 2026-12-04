@@ -397,6 +397,8 @@ namespace OnlineMongoMigrationProcessor.Workers
             try
             {
                 string version = await MongoHelper.GetServerVersionAsync(_sourceClient).ConfigureAwait(false);
+                MigrationJobContext.CurrentlyActiveJob.SourceServerVersion = version;
+                MigrationJobContext.SaveMigrationJob(MigrationJobContext.CurrentlyActiveJob);
                 _log.WriteLine($"Source server version check passed: {version}", LogType.Debug);
             }
             catch (Exception ex)
@@ -405,7 +407,15 @@ namespace OnlineMongoMigrationProcessor.Workers
                 return TaskResult.Retry;
             }
 
-
+            if (MongoHelper.IsServerVersionOlderThan(MigrationJobContext.CurrentlyActiveJob.SourceServerVersion, 4, 2)
+                && (MigrationJobContext.CurrentlyActiveJob.JobType != JobType.MongoDriver
+                    || Helper.IsOnline(MigrationJobContext.CurrentlyActiveJob)
+                    || MigrationJobContext.CurrentlyActiveJob.SyncBackEnabled
+                    || MigrationJobContext.CurrentlyActiveJob.ProcessingSyncBack))
+            {
+                _log.WriteLine("Sources older than MongoDB 4.2 require the read proxy and an offline MongoDB Driver job. Online, sync-only, and sync-back migrations are not supported.", LogType.Error);
+                return TaskResult.Abort;
+            }
 
             if (Helper.IsOnline(MigrationJobContext.CurrentlyActiveJob))
             {
@@ -419,9 +429,6 @@ namespace OnlineMongoMigrationProcessor.Workers
                 migrationUnit= MigrationJobContext.GetMigrationUnit(MigrationJobContext.CurrentlyActiveJob.MigrationUnitBasics[0].Id);
                 
                 var retValue = await MongoHelper.IsChangeStreamEnabledAsync(_log, _config.CACertContentsForSourceServer ?? string.Empty, MigrationJobContext.SourceConnectionString[MigrationJobContext.CurrentlyActiveJob.Id], migrationUnit);
-                MigrationJobContext.CurrentlyActiveJob.SourceServerVersion = retValue.Version;
-                MigrationJobContext.SaveMigrationJob(MigrationJobContext.CurrentlyActiveJob);
-
                 if (!retValue.IsCSEnabled)
                 {
                     MigrationJobContext.CurrentlyActiveJob.IsCompleted = true;
@@ -429,16 +436,6 @@ namespace OnlineMongoMigrationProcessor.Workers
                     return TaskResult.Abort;
                 }
 
-            }
-            else
-            {
-                _log.WriteLine("Offline job - getting source server version...", LogType.Debug);
-                //// Connect to the MongoDB server
-                var client = MongoClientFactory.Create(_log, MigrationJobContext.SourceConnectionString[MigrationJobContext.CurrentlyActiveJob.Id], true, _config.CACertContentsForSourceServer ?? string.Empty);
-                var version = await MongoHelper.GetServerVersionAsync(client).ConfigureAwait(false);
-                _log.WriteLine($"Source server version: {version}", LogType.Debug);
-                MigrationJobContext.CurrentlyActiveJob.SourceServerVersion = version;
-                MigrationJobContext.SaveMigrationJob(MigrationJobContext.CurrentlyActiveJob);
             }
 
             // Ensure complete cleanup of old processor before creating new one
@@ -1024,7 +1021,8 @@ namespace OnlineMongoMigrationProcessor.Workers
                 else
                 {
                     _log.WriteLine($"Using standard collection check for {mu.DatabaseName}.{mu.CollectionName}", LogType.Debug);
-                    checkExist = await MongoHelper.CheckCollectionExistsAsync(_sourceClient!, mu.DatabaseName, mu.CollectionName);
+                    checkExist = await MongoHelper.CheckCollectionExistsAsync(_sourceClient!, mu.DatabaseName, mu.CollectionName,
+                        MongoHelper.IsServerVersionOlderThan(MigrationJobContext.CurrentlyActiveJob.SourceServerVersion, 4, 2));
                 }
 
                 if (!checkExist)
@@ -1813,7 +1811,8 @@ namespace OnlineMongoMigrationProcessor.Workers
             if (MigrationJobContext.CurrentlyActiveJob!.JobType == JobType.RUOptimizedCopy)
                 checkExist = await MongoHelper.CheckRUCollectionExistsAsync(_sourceClient!, migrationUnit.DatabaseName, migrationUnit.CollectionName);
             else
-                checkExist = await MongoHelper.CheckCollectionExistsAsync(_sourceClient!, migrationUnit.DatabaseName, migrationUnit.CollectionName);
+                checkExist = await MongoHelper.CheckCollectionExistsAsync(_sourceClient!, migrationUnit.DatabaseName, migrationUnit.CollectionName,
+                    MongoHelper.IsServerVersionOlderThan(MigrationJobContext.CurrentlyActiveJob.SourceServerVersion, 4, 2));
 
             if (!checkExist)
             {
@@ -2153,7 +2152,8 @@ namespace OnlineMongoMigrationProcessor.Workers
                         if (MigrationJobContext.CurrentlyActiveJob.JobType == JobType.RUOptimizedCopy)
                             valid = await MongoHelper.CheckRUCollectionExistsAsync(_sourceClient!, migrationUnit.DatabaseName, migrationUnit.CollectionName);
                         else
-                            valid = await MongoHelper.CheckCollectionExistsAsync(_sourceClient!, migrationUnit.DatabaseName, migrationUnit.CollectionName);
+                            valid = await MongoHelper.CheckCollectionExistsAsync(_sourceClient!, migrationUnit.DatabaseName, migrationUnit.CollectionName,
+                                MongoHelper.IsServerVersionOlderThan(MigrationJobContext.CurrentlyActiveJob.SourceServerVersion, 4, 2));
 
                         // Immediate mode requires the unit to have completed offline copy. The fast-path above
                         // already handled completed units, so anything reaching here is not yet ready.
@@ -2225,8 +2225,6 @@ namespace OnlineMongoMigrationProcessor.Workers
                 if (HandleControlPause())
                     return;
 
-                FlagOfflineCompleteForSyncOnly();
-
                 if (!await EnsureMongoToolsAvailableAsync())
                     return;
 
@@ -2235,6 +2233,8 @@ namespace OnlineMongoMigrationProcessor.Workers
 
                 if (!await ExecutePrepareForMigrationAsync())
                     return;
+
+                FlagOfflineCompleteForSyncOnly();
 
                 JobStarting = false;
 
@@ -2716,6 +2716,15 @@ namespace OnlineMongoMigrationProcessor.Workers
                     _log.WriteLine($"CreateSingleChunk completed - returned {migrationChunks.Count} chunk(s)", LogType.Debug);
                 }
 
+                if (migrationChunks.Count == 0)
+                {
+                    var filter = MongoHelper.GetFilterDoc(migrationUnit.UserFilter);
+                    if (await collection.Find(filter).Limit(1).AnyAsync(cts))
+                        throw new InvalidOperationException($"Partitioning produced no chunks for non-empty collection {databaseName}.{collectionName}.");
+
+                    migrationChunks = CreateSingleChunk(databaseName, collectionName);
+                }
+
                 _log.WriteLine($"PartitionCollectionAsync completed - {migrationChunks.Count} chunks created for {databaseName}.{collectionName}", LogType.Debug);
                 return (migrationChunks, true);
             }
@@ -3028,11 +3037,14 @@ namespace OnlineMongoMigrationProcessor.Workers
                 throw;
             }
 
-            if (docCountByType == 0 || chunkBoundaries == null)
+            if (docCountByType == 0)
             {
                 _log.WriteLine($"No documents found for {migrationUnit.DatabaseName}.{migrationUnit.CollectionName} DataType: {dataType}", LogType.Debug);
                 return;
             }
+
+            if (chunkBoundaries == null)
+                throw new InvalidOperationException($"Partitioning produced no boundaries for {migrationUnit.DatabaseName}.{migrationUnit.CollectionName} DataType: {dataType} with {docCountByType} counted documents.");
 
             if (chunkBoundaries.Boundaries.Count == 0)
             {
